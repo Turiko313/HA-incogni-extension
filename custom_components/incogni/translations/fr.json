@@ -1,0 +1,32 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connecter votre compte Incogni",
+        "description": "Entrez vos identifiants Incogni. Vous pouvez ajouter plusieurs comptes en ajoutant cette intégration à nouveau.",
+        "data": {
+          "email": "Adresse e-mail",
+          "password": "Mot de passe",
+          "account_name": "Nom du compte (optionnel, affiché dans Home Assistant)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Ré-authentifier Incogni",
+        "description": "Vos identifiants Incogni ne sont plus valides. Veuillez les saisir à nouveau.",
+        "data": {
+          "email": "Adresse e-mail",
+          "password": "Mot de passe"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "E-mail ou mot de passe invalide. Veuillez réessayer.",
+      "cannot_connect": "Impossible de se connecter à Incogni. Vérifiez votre connexion internet.",
+      "unknown": "Une erreur inattendue s'est produite. Veuillez réessayer."
+    },
+    "abort": {
+      "already_configured": "Ce compte Incogni est déjà configuré.",
+      "reauth_successful": "La ré-authentification a réussi."
+    }
+  }
+}
