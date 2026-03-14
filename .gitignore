@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+.vs/
+*.har
+*.json
+!hacs.json
+!custom_components/incogni/manifest.json
+!custom_components/incogni/translations/*.json
+gen_readme.py
+write_readme.py
+check.txt
+readme_content.txt
+capture_incogni_graphql.py

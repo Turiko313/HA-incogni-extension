@@ -114,7 +114,10 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Incogni sensors from a config entry."""
-    coordinator: IncogniDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    entry_data = hass.data[DOMAIN][entry.entry_id]
+    coordinator: IncogniDataUpdateCoordinator = (
+        entry_data["coordinator"] if isinstance(entry_data, dict) else entry_data
+    )
 
     entities: list[SensorEntity] = []
 
@@ -221,7 +224,10 @@ class IncogniBrokerOverviewSensor(
         """Return total number of brokers."""
         if self.coordinator.data is None:
             return 0
-        return len(self.coordinator.data.get("brokers", []))
+        brokers: list[dict[str, Any]] = self.coordinator.data.get("brokers", [])
+        if brokers:
+            return len(brokers)
+        return int(_resolve_path(self.coordinator.data, ("brokers_by_severity", "total")))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

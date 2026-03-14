@@ -9,9 +9,18 @@ CONF_ACCOUNT_NAME = "account_name"
 
 # API
 API_BASE_URL = "https://incogni.com"
-API_LOGIN_PATH = "/api/auth/login"
+GRAPHQL_BASE_URL = "https://data.incogni.com/graphql"
+API_LOGIN_PATH = "/auth/api/login"
 API_STATS_PATH = "/api/removal-requests/stats"
 API_BROKERS_PATH = "/api/removal-requests"
+API_STATS_PATH_CANDIDATES = (
+    API_STATS_PATH,
+    "/auth/api/removal-requests/stats",
+)
+API_BROKERS_PATH_CANDIDATES = (
+    API_BROKERS_PATH,
+    "/auth/api/removal-requests",
+)
 
 # Data update interval in minutes
 DEFAULT_SCAN_INTERVAL = 30

@@ -37,13 +37,26 @@ class IncogniDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Incogni."""
+        raw_stats: dict[str, Any] = {}
+        raw_brokers: dict[str, Any] = {}
+
         try:
             raw_stats = await self.client.get_stats()
+        except IncogniAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except IncogniConnectionError as err:
+            raise UpdateFailed(str(err)) from err
+        except IncogniApiError as err:
+            _LOGGER.warning("Failed to fetch Incogni stats: %s", err)
+
+        try:
             raw_brokers = await self.client.get_brokers()
         except IncogniAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
-        except (IncogniConnectionError, IncogniApiError) as err:
+        except IncogniConnectionError as err:
             raise UpdateFailed(str(err)) from err
+        except IncogniApiError as err:
+            _LOGGER.warning("Failed to fetch Incogni brokers: %s", err)
 
         stats = self.client.parse_stats(raw_stats)
         brokers = self.client.parse_brokers(raw_brokers)
@@ -52,6 +65,14 @@ class IncogniDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         medium = sum(1 for b in brokers if b["severity"] == "medium")
         low = sum(1 for b in brokers if b["severity"] == "low")
 
+        if not brokers:
+            high = int(stats.get("brokers_high", 0))
+            medium = int(stats.get("brokers_medium", 0))
+            low = int(stats.get("brokers_low", 0))
+            total_from_stats = int(stats.get("brokers_total", 0))
+        else:
+            total_from_stats = len(brokers)
+
         return {
             "stats": stats,
             "brokers": brokers,
@@ -59,6 +80,6 @@ class IncogniDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "high": high,
                 "medium": medium,
                 "low": low,
-                "total": len(brokers),
+                "total": total_from_stats,
             },
         }

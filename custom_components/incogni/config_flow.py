@@ -91,7 +91,7 @@ class IncogniConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_reauth(
-        self, entry_data: dict[str, Any]
+        self, _entry_data: dict[str, Any]
     ) -> FlowResult:
         """Handle re-authentication when credentials become invalid."""
         return await self.async_step_reauth_confirm()
@@ -102,41 +102,46 @@ class IncogniConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Confirm re-authentication."""
         errors: dict[str, str] = {}
 
+        reauth_entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        if reauth_entry is None:
+            return self.async_abort(reason="unknown")
+
+        existing_email = reauth_entry.data[CONF_EMAIL].strip().lower()
+
         if user_input is not None:
             email = user_input[CONF_EMAIL].strip().lower()
             password = user_input[CONF_PASSWORD]
 
-            try:
-                await _validate_credentials(
-                    self.hass,
-                    {CONF_EMAIL: email, CONF_PASSWORD: password},
-                )
-            except IncogniAuthError:
+            if email != existing_email:
                 errors["base"] = "invalid_auth"
-            except IncogniConnectionError:
-                errors["base"] = "cannot_connect"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected error during Incogni re-authentication")
-                errors["base"] = "unknown"
             else:
-                # Update the existing entry with new credentials
-                existing_entry = await self.async_set_unique_id(email)
-                if existing_entry:
+                try:
+                    await _validate_credentials(
+                        self.hass,
+                        {CONF_EMAIL: email, CONF_PASSWORD: password},
+                    )
+                except IncogniAuthError:
+                    errors["base"] = "invalid_auth"
+                except IncogniConnectionError:
+                    errors["base"] = "cannot_connect"
+                except Exception:  # pylint: disable=broad-except
+                    _LOGGER.exception("Unexpected error during Incogni re-authentication")
+                    errors["base"] = "unknown"
+                else:
                     self.hass.config_entries.async_update_entry(
-                        existing_entry,
+                        reauth_entry,
                         data={
-                            **existing_entry.data,
+                            **reauth_entry.data,
                             CONF_EMAIL: email,
                             CONF_PASSWORD: password,
                         },
                     )
-                    await self.hass.config_entries.async_reload(existing_entry.entry_id)
+                    await self.hass.config_entries.async_reload(reauth_entry.entry_id)
                     return self.async_abort(reason="reauth_successful")
-                return self.async_abort(reason="reauth_successful")
 
         reauth_schema = vol.Schema(
             {
-                vol.Required(CONF_EMAIL): str,
+                vol.Required(CONF_EMAIL, default=existing_email): str,
                 vol.Required(CONF_PASSWORD): str,
             }
         )
