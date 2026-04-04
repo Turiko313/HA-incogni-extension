@@ -40,23 +40,28 @@ class IncogniDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         raw_stats: dict[str, Any] = {}
         raw_brokers: dict[str, Any] = {}
 
-        try:
-            raw_stats = await self.client.get_stats()
-        except IncogniAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except IncogniConnectionError as err:
-            raise UpdateFailed(str(err)) from err
-        except IncogniApiError as err:
-            _LOGGER.warning("Failed to fetch Incogni stats: %s", err)
+        import asyncio
+        results = await asyncio.gather(
+            self.client.get_stats(),
+            self.client.get_brokers(),
+            return_exceptions=True
+        )
 
-        try:
-            raw_brokers = await self.client.get_brokers()
-        except IncogniAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except IncogniConnectionError as err:
-            raise UpdateFailed(str(err)) from err
-        except IncogniApiError as err:
-            _LOGGER.warning("Failed to fetch Incogni brokers: %s", err)
+        for res in results:
+            if isinstance(res, IncogniAuthError):
+                raise ConfigEntryAuthFailed(str(res)) from res
+            if isinstance(res, IncogniConnectionError):
+                raise UpdateFailed(str(res)) from res
+
+        if isinstance(results[0], Exception):
+            _LOGGER.warning("Failed to fetch Incogni stats: %s", results[0])
+        else:
+            raw_stats = results[0]
+
+        if isinstance(results[1], Exception):
+            _LOGGER.warning("Failed to fetch Incogni brokers: %s", results[1])
+        else:
+            raw_brokers = results[1]
 
         stats = self.client.parse_stats(raw_stats)
         brokers = self.client.parse_brokers(raw_brokers)

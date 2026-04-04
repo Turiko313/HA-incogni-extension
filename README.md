@@ -10,6 +10,7 @@ Integration Home Assistant pour surveiller votre tableau de bord [Incogni](https
 - **Vue d ensemble des brokers** : nombre de brokers par niveau de risque (high / medium / low)
 - **Sensor Broker Overview** : liste complete de tous les brokers avec leur statut et criticite
 - **Donnees en temps reel** : recuperation via l API GraphQL d Incogni (identique au site web)
+- **Performances optimisees** : executions des requetes asynchrones en parallele pour de meilleures performances
 - **Plusieurs comptes** : ajoutez autant de comptes Incogni que souhaite
 - **Interface de configuration UI** : saisie securisee des identifiants directement dans Home Assistant
 

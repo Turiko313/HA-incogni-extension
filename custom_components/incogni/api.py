@@ -93,7 +93,7 @@ class IncogniApiClient:
                 if response.status not in (200, 201):
                     text = await response.text()
                     raise IncogniApiError(
-                        f"Login failed with status {response.status}: {text}"
+                        f"Login failed with status {response.status}: {text[:500]}"
                     )
                 try:
                     data: dict[str, Any] = await response.json()
@@ -191,7 +191,7 @@ class IncogniApiClient:
                         if resp.status >= 400:
                             text = await resp.text()
                             raise IncogniApiError(
-                                f"Request failed for {path} with status {resp.status}: {text}"
+                                f"Request failed for {path} with status {resp.status}: {text[:500]}"
                             )
 
                         payload: dict[str, Any] = await resp.json()
@@ -243,7 +243,7 @@ class IncogniApiClient:
                 if resp.status >= 400:
                     text = await resp.text()
                     raise IncogniApiError(
-                        f"authenticated-user failed with status {resp.status}: {text}"
+                        f"authenticated-user failed with status {resp.status}: {text[:500]}"
                     )
                 data: dict[str, Any] = await resp.json()
         except aiohttp.ClientConnectionError as err:
@@ -293,7 +293,7 @@ class IncogniApiClient:
                 if resp.status >= 400:
                     text = await resp.text()
                     raise IncogniApiError(
-                        f"GraphQL request failed with status {resp.status}: {text}"
+                        f"GraphQL request failed with status {resp.status}: {text[:500]}"
                     )
                 data: dict[str, Any] = await resp.json()
         except aiohttp.ClientConnectionError as err:
