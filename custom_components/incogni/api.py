@@ -61,10 +61,9 @@ class IncogniApiClient:
         "     id externalId name createdAt updatedAt"
         "     userStatuses { status __typename }"
         "     type severity complianceScore avgResolutionTime recurringInterval"
-        "     risks { id name __typename }"
-        "     __typename"
+        "     risks { id name }"
         "   }"
-        "   messageCode totalCount __typename"
+        "   totalCount"
         " }"
         "}"
     )
@@ -72,19 +71,15 @@ class IncogniApiClient:
     _BROKER_DETAILS_QUERY = (
         "query BrokerDetails($isPolling: Boolean) {"
         " brokerDetails(isPolling: $isPolling) {"
-        "   messageCode"
         "   compliance {"
-        "     avgResolutionTime compliant inconsistent resistant"
-        "     undetermined __typename"
+        "     avgResolutionTime compliant inconsistent resistant undetermined"
         "   }"
         "   overview {"
-        "     all { lastMonth total __typename }"
-        "     in_progress { lastMonth total __typename }"
-        "     monitoring { lastMonth total __typename }"
-        "     suppressed { lastMonth total __typename }"
-        "     __typename"
+        "     all { lastMonth total }"
+        "     in_progress { lastMonth total }"
+        "     monitoring { lastMonth total }"
+        "     suppressed { lastMonth total }"
         "   }"
-        "   __typename"
         " }"
         "}"
     )
@@ -298,7 +293,9 @@ class IncogniApiClient:
             if not isinstance(error, dict):
                 continue
             extensions = error.get("extensions")
-            code = extensions.get("code") if isinstance(extensions, dict) else None
+            code = error.get("code")
+            if code is None and isinstance(extensions, dict):
+                code = extensions.get("code")
             message = str(error.get("message") or "").lower()
             if code in ("UNAUTHENTICATED", "FORBIDDEN") or any(
                 word in message

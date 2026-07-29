@@ -125,6 +125,7 @@ async def test_dashboard_uses_one_overview_and_one_broker_query(
         operation = body["operationName"]
         operations.append(operation)
         assert request.headers["Authorization"] == "Bearer token"
+        assert "messageCode" not in body["query"]
 
         if operation == "BrokerDetails":
             return web.json_response(
@@ -225,7 +226,18 @@ async def test_graphql_reauthenticates_once_after_unauthorized_response(
         nonlocal graphql_count
         graphql_count += 1
         if graphql_count == 1:
-            return web.json_response({}, status=401)
+            return web.json_response(
+                {
+                    "errors": [
+                        {
+                            "message": "Unauthorized",
+                            "code": "UNAUTHENTICATED",
+                            "status": 401,
+                        }
+                    ],
+                    "data": None,
+                }
+            )
         return web.json_response({"data": {"ok": True}})
 
     app = web.Application()
