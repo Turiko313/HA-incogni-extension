@@ -21,6 +21,7 @@
     },
     "error": {
       "invalid_auth": "Invalid email or password. Please try again.",
+      "two_factor_required": "This account uses two-factor authentication, which this integration cannot complete automatically.",
       "cannot_connect": "Unable to connect to Incogni. Check your internet connection.",
       "unknown": "An unexpected error occurred. Please try again."
     },

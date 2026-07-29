@@ -1,4 +1,5 @@
 """Config flow for the Incogni integration."""
+
 from __future__ import annotations
 
 import logging
@@ -6,13 +7,18 @@ from typing import Any
 
 import aiohttp
 import voluptuous as vol
-
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .api import IncogniApiClient, IncogniAuthError, IncogniConnectionError, IncogniApiError
+from .api import (
+    IncogniApiClient,
+    IncogniApiError,
+    IncogniAuthError,
+    IncogniConnectionError,
+    IncogniTwoFactorRequired,
+)
 from .const import CONF_ACCOUNT_NAME, CONF_EMAIL, CONF_PASSWORD, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,14 +36,21 @@ async def _validate_credentials(
     hass: HomeAssistant, data: dict[str, Any]
 ) -> dict[str, Any]:
     """Validate user credentials against the Incogni API."""
-    session = async_get_clientsession(hass)
+    session = async_create_clientsession(
+        hass,
+        auto_cleanup=False,
+        cookie_jar=aiohttp.CookieJar(unsafe=True),
+    )
     client = IncogniApiClient(
         email=data[CONF_EMAIL],
         password=data[CONF_PASSWORD],
         session=session,
     )
-    await client.authenticate()
-    return {"client": client}
+    try:
+        await client.get_dashboard_data()
+    finally:
+        session.detach()
+    return {}
 
 
 class IncogniConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -65,6 +78,8 @@ class IncogniConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self.hass,
                     {CONF_EMAIL: email, CONF_PASSWORD: password},
                 )
+            except IncogniTwoFactorRequired:
+                errors["base"] = "two_factor_required"
             except IncogniAuthError:
                 errors["base"] = "invalid_auth"
             except IncogniConnectionError:
@@ -90,9 +105,7 @@ class IncogniConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_reauth(
-        self, _entry_data: dict[str, Any]
-    ) -> FlowResult:
+    async def async_step_reauth(self, _entry_data: dict[str, Any]) -> FlowResult:
         """Handle re-authentication when credentials become invalid."""
         return await self.async_step_reauth_confirm()
 
@@ -102,7 +115,9 @@ class IncogniConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Confirm re-authentication."""
         errors: dict[str, str] = {}
 
-        reauth_entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        reauth_entry = self.hass.config_entries.async_get_entry(
+            self.context["entry_id"]
+        )
         if reauth_entry is None:
             return self.async_abort(reason="unknown")
 
@@ -120,12 +135,18 @@ class IncogniConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         self.hass,
                         {CONF_EMAIL: email, CONF_PASSWORD: password},
                     )
+                except IncogniTwoFactorRequired:
+                    errors["base"] = "two_factor_required"
                 except IncogniAuthError:
                     errors["base"] = "invalid_auth"
                 except IncogniConnectionError:
                     errors["base"] = "cannot_connect"
+                except IncogniApiError:
+                    errors["base"] = "unknown"
                 except Exception:  # pylint: disable=broad-except
-                    _LOGGER.exception("Unexpected error during Incogni re-authentication")
+                    _LOGGER.exception(
+                        "Unexpected error during Incogni re-authentication"
+                    )
                     errors["base"] = "unknown"
                 else:
                     self.hass.config_entries.async_update_entry(

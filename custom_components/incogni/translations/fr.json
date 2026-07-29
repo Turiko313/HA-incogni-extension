@@ -21,6 +21,7 @@
     },
     "error": {
       "invalid_auth": "E-mail ou mot de passe invalide. Veuillez réessayer.",
+      "two_factor_required": "Ce compte utilise l’authentification à deux facteurs, que cette intégration ne peut pas effectuer automatiquement.",
       "cannot_connect": "Impossible de se connecter à Incogni. Vérifiez votre connexion internet.",
       "unknown": "Une erreur inattendue s'est produite. Veuillez réessayer."
     },

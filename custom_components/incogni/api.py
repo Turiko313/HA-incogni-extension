@@ -1,6 +1,8 @@
-"""Incogni API client."""
+"""Asynchronous client for the Incogni web API."""
+
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -10,23 +12,17 @@ import aiohttp
 from .const import (
     API_BASE_URL,
     API_BROKERS_PATH_CANDIDATES,
-    API_BROKERS_PATH,
     API_LOGIN_PATH,
     API_STATS_PATH_CANDIDATES,
-    API_STATS_PATH,
     GRAPHQL_BASE_URL,
     TOKEN_REFRESH_MARGIN,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-# Broker severity mapping based on Incogni broker categories.
-# Categories returned by the API are mapped to three risk levels:
-#   high   – brokers that aggregate or expose particularly sensitive data
-#   medium – brokers likely to include personal information
-#   low    – brokers focused on marketing or other less-sensitive uses
-# These category strings correspond to the `category` field in each broker
-# record returned by the /api/removal-requests endpoint.
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
+
+# Categories used by the legacy REST API.
 SEVERITY_MAP = {
     "data_aggregators": "high",
     "financial_information": "high",
@@ -39,20 +35,59 @@ SEVERITY_MAP = {
 }
 
 
-class IncogniAuthError(Exception):
+class IncogniApiError(Exception):
+    """Base Incogni API error."""
+
+
+class IncogniAuthError(IncogniApiError):
     """Authentication error."""
 
 
-class IncogniConnectionError(Exception):
+class IncogniTwoFactorRequired(IncogniAuthError):
+    """Two-factor authentication must be completed in a browser."""
+
+
+class IncogniConnectionError(IncogniApiError):
     """Connection error."""
 
 
-class IncogniApiError(Exception):
-    """General API error."""
-
-
 class IncogniApiClient:
-    """Client to interact with the Incogni web API."""
+    """Client for the private API used by the Incogni web application."""
+
+    _BROKERS_QUERY = (
+        "query Brokers($fetchOptions: FetchBrokersDto!) {"
+        " brokers(fetchOptions: $fetchOptions) {"
+        "   records {"
+        "     id externalId name createdAt updatedAt"
+        "     userStatuses { status __typename }"
+        "     type severity complianceScore avgResolutionTime recurringInterval"
+        "     risks { id name __typename }"
+        "     __typename"
+        "   }"
+        "   messageCode totalCount __typename"
+        " }"
+        "}"
+    )
+
+    _BROKER_DETAILS_QUERY = (
+        "query BrokerDetails($isPolling: Boolean) {"
+        " brokerDetails(isPolling: $isPolling) {"
+        "   messageCode"
+        "   compliance {"
+        "     avgResolutionTime compliant inconsistent resistant"
+        "     undetermined __typename"
+        "   }"
+        "   overview {"
+        "     all { lastMonth total __typename }"
+        "     in_progress { lastMonth total __typename }"
+        "     monitoring { lastMonth total __typename }"
+        "     suppressed { lastMonth total __typename }"
+        "     __typename"
+        "   }"
+        "   __typename"
+        " }"
+        "}"
+    )
 
     def __init__(
         self,
@@ -60,206 +95,217 @@ class IncogniApiClient:
         password: str,
         session: aiohttp.ClientSession,
     ) -> None:
-        """Initialise the API client."""
+        """Initialize the client."""
         self._email = email
         self._password = password
         self._session = session
         self._access_token: str | None = None
-        self._token_expiry: float = 0.0
+        self._token_expiry = 0.0
         self._is_authenticated = False
-        self._last_auth_payload: dict[str, Any] = {}
-        self._headers: dict[str, str] = {
-            "Content-Type": "application/json",
+        self._auth_lock = asyncio.Lock()
+        self._headers = {
             "Accept": "application/json",
+            "Content-Type": "application/json",
             "User-Agent": (
-                "Mozilla/5.0 (X11; Linux x86_64) "
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/120.0.0.0 Safari/537.36"
+                "Chrome/131.0.0.0 Safari/537.36"
             ),
         }
 
-    # ------------------------------------------------------------------
-    # Authentication
-    # ------------------------------------------------------------------
-
-    async def authenticate(self) -> None:
-        """Log in and establish an authenticated API session."""
-        url = f"{API_BASE_URL}{API_LOGIN_PATH}"
-        payload = {"email": self._email, "password": self._password}
+    @staticmethod
+    async def _response_json(
+        response: aiohttp.ClientResponse, context: str
+    ) -> dict[str, Any]:
+        """Decode an object response and provide a useful API error."""
         try:
-            async with self._session.post(
-                url, json=payload, headers=self._headers
-            ) as response:
-                if response.status not in (200, 201):
-                    text = await response.text()
-                    raise IncogniApiError(
-                        f"Login failed with status {response.status}: {text[:500]}"
-                    )
-                try:
-                    data: dict[str, Any] = await response.json()
-                except aiohttp.ContentTypeError as err:
-                    text = await response.text()
-                    raise IncogniApiError(
-                        f"Login response is not JSON: {text[:300]}"
-                    ) from err
-        except aiohttp.ClientConnectionError as err:
-            raise IncogniConnectionError(
-                f"Cannot connect to Incogni: {err}"
+            payload = await response.json()
+        except (aiohttp.ContentTypeError, ValueError) as err:
+            text = await response.text()
+            raise IncogniApiError(
+                f"{context} returned an invalid JSON response: {text[:300]}"
             ) from err
-        except aiohttp.ClientError as err:
-            raise IncogniApiError(f"HTTP client error during login: {err}") from err
+        if not isinstance(payload, dict):
+            raise IncogniApiError(f"{context} returned an unexpected response")
+        return payload
 
-        error_obj = data.get("error") if isinstance(data, dict) else None
-        if isinstance(error_obj, dict):
-            error_code = error_obj.get("code")
-            error_message = error_obj.get("message") or "Authentication failed"
-            if error_code in (401, 403):
-                raise IncogniAuthError(str(error_message))
-            raise IncogniApiError(str(error_message))
-
-        # Extract access token if present; some API variants rely on session cookies.
-        token = (
-            data.get("access_token")
-            or data.get("token")
-            or data.get("accessToken")
-            or (data.get("data") or {}).get("access_token")
-            or (data.get("data") or {}).get("token")
-        )
-        self._last_auth_payload = data if isinstance(data, dict) else {}
-        if token:
-            self._access_token = token
-            # Some APIs return expires_in (seconds), fall back to 3600
-            expires_in = (
-                data.get("expires_in")
-                or data.get("expiresIn")
-                or (data.get("data") or {}).get("expires_in")
-                or 3600
-            )
-            self._token_expiry = time.monotonic() + int(expires_in)
-
-        self._is_authenticated = True
-        _LOGGER.debug(
-            "Incogni: authenticated successfully (token=%s, cookie_count=%s, auth_keys=%s)",
-            "yes" if self._access_token else "no",
-            len(self._session.cookie_jar) if hasattr(self._session.cookie_jar, '__len__') else '?',
-            sorted(data.keys()) if isinstance(data, dict) else '?',
-        )
-
-    async def _ensure_token(self) -> None:
-        """Re-authenticate if the current auth context is missing/expired."""
-        if not self._is_authenticated:
-            await self.authenticate()
-            return
-
-        if self._access_token is not None and (
-            time.monotonic() >= self._token_expiry - TOKEN_REFRESH_MARGIN
-        ):
-            await self.authenticate()
+    @staticmethod
+    def _api_error(payload: dict[str, Any]) -> tuple[int | None, str] | None:
+        """Return an API error code and message, when present."""
+        error = payload.get("error")
+        if not isinstance(error, dict):
+            return None
+        raw_code = error.get("code")
+        try:
+            code = int(raw_code) if raw_code is not None else None
+        except (TypeError, ValueError):
+            code = None
+        return code, str(error.get("message") or "Unexpected Incogni API error")
 
     def _auth_headers(self) -> dict[str, str]:
-        """Return headers, adding Bearer token only when available."""
-        headers = {**self._headers}
+        """Return request headers including the current bearer token."""
+        headers = dict(self._headers)
         if self._access_token:
             headers["Authorization"] = f"Bearer {self._access_token}"
         return headers
 
-    async def _request_json_with_reauth(
-        self,
-        paths: tuple[str, ...],
-        *,
-        params: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Request JSON from the first matching endpoint with one re-auth retry."""
-        await self._ensure_token()
-
-        last_error: Exception | None = None
-
-        for path in paths:
-            url = f"{API_BASE_URL}{path}"
-            for attempt in (1, 2):
-                try:
-                    async with self._session.get(
-                        url, headers=self._auth_headers(), params=params
-                    ) as resp:
-                        if resp.status == 404:
-                            break
-
-                        if resp.status in (401, 403) and attempt == 1:
-                            await self.authenticate()
-                            continue
-
-                        if resp.status >= 400:
-                            text = await resp.text()
-                            raise IncogniApiError(
-                                f"Request failed for {path} with status {resp.status}: {text[:500]}"
-                            )
-
-                        payload: dict[str, Any] = await resp.json()
-                        error_obj = payload.get("error") if isinstance(payload, dict) else None
-                        if isinstance(error_obj, dict):
-                            code = error_obj.get("code")
-                            msg = error_obj.get("message") or "Unexpected API error"
-                            if code in (401, 403) and attempt == 1:
-                                await self.authenticate()
-                                continue
-                            if code in (401, 403):
-                                raise IncogniAuthError(str(msg))
-                            raise IncogniApiError(str(msg))
-
-                        return payload
-                except aiohttp.ClientConnectionError as err:
-                    last_error = IncogniConnectionError(
-                        f"Cannot connect to Incogni: {err}"
-                    )
-                    break
-                except aiohttp.ClientError as err:
-                    last_error = IncogniApiError(f"Unexpected response: {err}")
-                    break
-                except IncogniApiError as err:
-                    last_error = err
-                    break
-
-        if last_error is not None:
-            raise last_error
-
-        auth_keys = sorted(self._last_auth_payload.keys()) if self._last_auth_payload else []
-        raise IncogniApiError(
-            f"No compatible endpoint found for this API call (auth payload keys: {auth_keys})"
+    def _token_is_valid(self) -> bool:
+        """Return whether the current authentication context is still valid."""
+        return self._is_authenticated and (
+            self._access_token is None
+            or time.monotonic() < self._token_expiry - TOKEN_REFRESH_MARGIN
         )
 
-    async def _get_authenticated_user(self) -> dict[str, Any]:
-        """Fetch authenticated user payload from the auth backend."""
-        if not self._access_token:
-            raise IncogniApiError("No token available to call authenticated-user endpoint")
+    def _invalidate_auth(self) -> None:
+        """Invalidate the current authentication context."""
+        self._is_authenticated = False
+        self._access_token = None
+        self._token_expiry = 0.0
 
-        url = f"{API_BASE_URL}/auth/api/authenticated-user"
-        payload = {"token": self._access_token}
+    async def authenticate(self) -> None:
+        """Log in and establish the cookie session required by GraphQL."""
+        async with self._auth_lock:
+            await self._authenticate_unlocked()
+
+    async def _ensure_authenticated(self) -> None:
+        """Authenticate only when the current context is missing or expired."""
+        if self._token_is_valid():
+            return
+        async with self._auth_lock:
+            if not self._token_is_valid():
+                await self._authenticate_unlocked()
+
+    async def _authenticate_unlocked(self) -> None:
+        """Perform authentication while holding the authentication lock."""
+        self._invalidate_auth()
+        url = f"{API_BASE_URL}{API_LOGIN_PATH}"
         try:
             async with self._session.post(
                 url,
-                json=payload,
+                json={"email": self._email, "password": self._password},
                 headers=self._headers,
-            ) as resp:
-                if resp.status >= 400:
-                    text = await resp.text()
+                timeout=REQUEST_TIMEOUT,
+            ) as response:
+                if response.status in (401, 403):
+                    raise IncogniAuthError("Invalid Incogni credentials")
+                if response.status >= 400:
+                    text = await response.text()
                     raise IncogniApiError(
-                        f"authenticated-user failed with status {resp.status}: {text[:500]}"
+                        f"Login failed with status {response.status}: {text[:300]}"
                     )
-                data: dict[str, Any] = await resp.json()
+                payload = await self._response_json(response, "Login")
+        except asyncio.TimeoutError as err:
+            raise IncogniConnectionError("Incogni login timed out") from err
         except aiohttp.ClientConnectionError as err:
             raise IncogniConnectionError(f"Cannot connect to Incogni: {err}") from err
         except aiohttp.ClientError as err:
-            raise IncogniApiError(f"Unexpected response: {err}") from err
+            raise IncogniApiError(f"HTTP error during Incogni login: {err}") from err
 
-        error_obj = data.get("error") if isinstance(data, dict) else None
-        if isinstance(error_obj, dict):
-            code = error_obj.get("code")
-            msg = error_obj.get("message") or "authenticated-user call failed"
+        if api_error := self._api_error(payload):
+            code, message = api_error
             if code in (401, 403):
-                raise IncogniAuthError(str(msg))
-            raise IncogniApiError(str(msg))
+                raise IncogniAuthError(message)
+            raise IncogniApiError(message)
 
-        return data
+        auth_data = payload.get("data")
+        if not isinstance(auth_data, dict):
+            auth_data = payload
+
+        next_step = auth_data.get("nextStep") or auth_data.get("next_step")
+        if str(next_step).lower() == "2fa":
+            raise IncogniTwoFactorRequired(
+                "Two-factor authentication is enabled for this Incogni account"
+            )
+
+        token = (
+            auth_data.get("access_token")
+            or auth_data.get("accessToken")
+            or auth_data.get("token")
+        )
+        if not isinstance(token, str) or not token:
+            raise IncogniApiError("Incogni login response did not include a token")
+
+        expires_in = auth_data.get("expires_in") or auth_data.get("expiresIn") or 3600
+        try:
+            expires_seconds = max(int(expires_in), TOKEN_REFRESH_MARGIN + 1)
+        except (TypeError, ValueError):
+            expires_seconds = 3600
+
+        self._access_token = token
+        self._token_expiry = time.monotonic() + expires_seconds
+
+        # The website performs this exchange immediately after login. Besides
+        # validating the user, it establishes the cookie consumed by
+        # data.incogni.com.
+        try:
+            user_payload = await self._get_authenticated_user()
+        except Exception:
+            self._invalidate_auth()
+            raise
+        if not isinstance(user_payload.get("data"), dict):
+            self._invalidate_auth()
+            raise IncogniAuthError("Incogni did not return an authenticated user")
+
+        self._is_authenticated = True
+        _LOGGER.debug("Authenticated with Incogni successfully")
+
+    async def _get_authenticated_user(self) -> dict[str, Any]:
+        """Exchange the login token for an authenticated web session."""
+        if not self._access_token:
+            raise IncogniAuthError("No Incogni authentication token is available")
+
+        try:
+            async with self._session.post(
+                f"{API_BASE_URL}/auth/api/authenticated-user",
+                json={"token": self._access_token},
+                headers=self._headers,
+                timeout=REQUEST_TIMEOUT,
+            ) as response:
+                if response.status in (401, 403):
+                    raise IncogniAuthError("Incogni session exchange was rejected")
+                if response.status >= 400:
+                    text = await response.text()
+                    raise IncogniApiError(
+                        "Incogni session exchange failed with status "
+                        f"{response.status}: {text[:300]}"
+                    )
+                payload = await self._response_json(
+                    response, "Authenticated-user endpoint"
+                )
+        except asyncio.TimeoutError as err:
+            raise IncogniConnectionError("Incogni session exchange timed out") from err
+        except aiohttp.ClientConnectionError as err:
+            raise IncogniConnectionError(f"Cannot connect to Incogni: {err}") from err
+        except aiohttp.ClientError as err:
+            raise IncogniApiError(
+                f"HTTP error during Incogni session exchange: {err}"
+            ) from err
+
+        if api_error := self._api_error(payload):
+            code, message = api_error
+            if code in (401, 403):
+                raise IncogniAuthError(message)
+            raise IncogniApiError(message)
+        return payload
+
+    @staticmethod
+    def _has_graphql_auth_error(payload: dict[str, Any]) -> bool:
+        """Return whether a GraphQL response contains an authentication error."""
+        errors = payload.get("errors")
+        if not isinstance(errors, list):
+            return False
+        for error in errors:
+            if not isinstance(error, dict):
+                continue
+            extensions = error.get("extensions")
+            code = extensions.get("code") if isinstance(extensions, dict) else None
+            message = str(error.get("message") or "").lower()
+            if code in ("UNAUTHENTICATED", "FORBIDDEN") or any(
+                word in message
+                for word in ("unauthorized", "unauthenticated", "forbidden")
+            ):
+                return True
+        return False
 
     async def _post_graphql(
         self,
@@ -267,473 +313,420 @@ class IncogniApiClient:
         query: str,
         variables: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Call Incogni GraphQL endpoint."""
-        await self._ensure_token()
-
-        payload = {
-            "operationName": operation_name,
-            "query": query,
-            "variables": variables or {},
-        }
-        headers = {
-            **self._auth_headers(),
-            "x-apollo-operation-name": operation_name,
-            "apollo-require-preflight": "true",
-            "Origin": "https://incogni.com",
-            "Referer": "https://incogni.com/app",
-        }
-        try:
-            async with self._session.post(
-                GRAPHQL_BASE_URL,
-                json=payload,
-                headers=headers,
-            ) as resp:
-                if resp.status in (401, 403):
-                    raise IncogniAuthError("GraphQL authentication failed")
-                if resp.status >= 400:
-                    text = await resp.text()
-                    raise IncogniApiError(
-                        f"GraphQL request failed with status {resp.status}: {text[:500]}"
+        """Call GraphQL, re-authenticating once when the session expires."""
+        for attempt in range(2):
+            await self._ensure_authenticated()
+            headers = {
+                **self._auth_headers(),
+                "Origin": API_BASE_URL,
+                "Referer": f"{API_BASE_URL}/app",
+                "apollo-require-preflight": "true",
+                "x-apollo-operation-name": operation_name,
+            }
+            try:
+                async with self._session.post(
+                    GRAPHQL_BASE_URL,
+                    json={
+                        "operationName": operation_name,
+                        "query": query,
+                        "variables": variables or {},
+                    },
+                    headers=headers,
+                    timeout=REQUEST_TIMEOUT,
+                ) as response:
+                    if response.status in (401, 403):
+                        if attempt == 0:
+                            self._invalidate_auth()
+                            continue
+                        raise IncogniAuthError("Incogni GraphQL session was rejected")
+                    if response.status >= 400:
+                        text = await response.text()
+                        raise IncogniApiError(
+                            f"GraphQL {operation_name} failed with status "
+                            f"{response.status}: {text[:300]}"
+                        )
+                    payload = await self._response_json(
+                        response, f"GraphQL {operation_name}"
                     )
-                data: dict[str, Any] = await resp.json()
-        except aiohttp.ClientConnectionError as err:
-            raise IncogniConnectionError(f"Cannot connect to Incogni: {err}") from err
-        except aiohttp.ClientError as err:
-            raise IncogniApiError(f"Unexpected GraphQL response: {err}") from err
+            except asyncio.TimeoutError as err:
+                raise IncogniConnectionError(
+                    f"GraphQL {operation_name} timed out"
+                ) from err
+            except aiohttp.ClientConnectionError as err:
+                raise IncogniConnectionError(
+                    f"Cannot connect to Incogni: {err}"
+                ) from err
+            except aiohttp.ClientError as err:
+                raise IncogniApiError(
+                    f"HTTP error during GraphQL {operation_name}: {err}"
+                ) from err
 
-        if data.get("errors"):
-            raise IncogniApiError(f"GraphQL returned errors: {data['errors']}")
+            if self._has_graphql_auth_error(payload):
+                if attempt == 0:
+                    self._invalidate_auth()
+                    continue
+                raise IncogniAuthError("Incogni GraphQL authentication failed")
+            if payload.get("errors"):
+                raise IncogniApiError(
+                    f"GraphQL {operation_name} returned errors: {payload['errors']}"
+                )
+            return payload
 
-        _LOGGER.debug("GraphQL %s response keys: %s", operation_name, list(data.keys()) if isinstance(data, dict) else type(data))
-        return data
+        raise IncogniAuthError("Incogni GraphQL authentication failed")
 
     async def _get_broker_details_graphql(self) -> dict[str, Any]:
-        """Fetch broker details via GraphQL used by the website app."""
-        query = (
-            "query BrokerDetails($isPolling: Boolean) {"
-            " brokerDetails(isPolling: $isPolling) {"
-            "   messageCode"
-            "   compliance { avgResolutionTime compliant inconsistent resistant undetermined __typename }"
-            "   overview {"
-            "     all { lastMonth total __typename }"
-            "     in_progress { lastMonth total __typename }"
-            "     monitoring { lastMonth total __typename }"
-            "     suppressed { lastMonth total __typename }"
-            "     __typename"
-            "   }"
-            "   __typename"
-            " }"
-            "}"
-        )
+        """Fetch dashboard overview data."""
         payload = await self._post_graphql(
             "BrokerDetails",
-            query,
+            self._BROKER_DETAILS_QUERY,
             {"isPolling": True},
         )
-        data = payload.get("data") if isinstance(payload, dict) else None
+        data = payload.get("data")
         details = data.get("brokerDetails") if isinstance(data, dict) else None
         if not isinstance(details, dict):
-            raise IncogniApiError("GraphQL BrokerDetails payload missing brokerDetails")
+            raise IncogniApiError("BrokerDetails response is missing brokerDetails")
         return details
 
-    async def _get_dashboard_activity_log_graphql(
-        self,
-        page: int = 1,
-        page_size: int = 200,
-    ) -> list[dict[str, Any]]:
-        """Fetch dashboard activity log records via GraphQL."""
-        query = (
-            "query DashboardActivityLog($fetchOptions: FetchActivityLogDto!) {"
-            " dashboardActivityLog(options: $fetchOptions) {"
-            "   records {"
-            "     createdAt"
-            "     activityLogStatus"
-            "     brokerName"
-            "     __typename"
-            "   }"
-            "   __typename"
-            " }"
-            "}"
-        )
-        payload = await self._post_graphql(
-            "DashboardActivityLog",
-            query,
-            {"fetchOptions": {"page": page, "pageSize": page_size}},
-        )
-        data = payload.get("data") if isinstance(payload, dict) else None
-        activity = data.get("dashboardActivityLog") if isinstance(data, dict) else None
-        records = activity.get("records") if isinstance(activity, dict) else None
-        if not isinstance(records, list):
-            return []
-        return [r for r in records if isinstance(r, dict)]
-
-    async def _get_dashboard_activity_log_graphql_all(
-        self,
-        page_size: int = 200,
-        max_pages: int = 50,
-    ) -> list[dict[str, Any]]:
-        """Fetch all dashboard activity log records through pagination."""
-        all_records: list[dict[str, Any]] = []
-        for page in range(1, max_pages + 1):
-            records = await self._get_dashboard_activity_log_graphql(
-                page=page,
-                page_size=page_size,
-            )
-            if not records:
-                break
-            all_records.extend(records)
-            if len(records) < page_size:
-                break
-        return all_records
-
-    # Full Brokers GraphQL query matching the web app
-    _BROKERS_QUERY = (
-        "query Brokers($fetchOptions: FetchBrokersDto!) {"
-        " brokers(fetchOptions: $fetchOptions) {"
-        "   records {"
-        "     id"
-        "     externalId"
-        "     name"
-        "     createdAt"
-        "     updatedAt"
-        "     userStatuses { status __typename }"
-        "     type"
-        "     description"
-        "     severity"
-        "     complianceScore"
-        "     avgResolutionTime"
-        "     recurringInterval"
-        "     risks { id name __typename }"
-        "     __typename"
-        "   }"
-        "   messageCode"
-        "   totalCount"
-        "   __typename"
-        " }"
-        "}"
-    )
-
-    async def _get_brokers_graphql_count(
-        self,
-        filters: dict[str, str] | None = None,
-    ) -> int:
-        """Return totalCount for a given filter without fetching all records."""
-        payload = await self._post_graphql(
-            "Brokers",
-            self._BROKERS_QUERY,
-            {
-                "fetchOptions": {
-                    "filters": filters or {},
-                    "page": 1,
-                    "pageSize": 1,
-                }
-            },
-        )
-        data = payload.get("data") if isinstance(payload, dict) else None
-        brokers_data = data.get("brokers") if isinstance(data, dict) else None
-        if isinstance(brokers_data, dict):
-            return int(brokers_data.get("totalCount", 0))
-        return 0
-
     async def _get_brokers_graphql_all(
-        self,
-        filters: dict[str, str] | None = None,
-        page_size: int = 100,
-        max_pages: int = 50,
+        self, page_size: int = 100, max_pages: int = 50
     ) -> list[dict[str, Any]]:
-        """Fetch all brokers matching a filter via GraphQL pagination."""
-        all_records: list[dict[str, Any]] = []
+        """Fetch the complete broker list with bounded pagination."""
+        records: list[dict[str, Any]] = []
+        expected_total: int | None = None
+
         for page in range(1, max_pages + 1):
             payload = await self._post_graphql(
                 "Brokers",
                 self._BROKERS_QUERY,
                 {
                     "fetchOptions": {
-                        "filters": filters or {},
+                        "filters": {},
                         "page": page,
                         "pageSize": page_size,
                     }
                 },
             )
-            data = payload.get("data") if isinstance(payload, dict) else None
-            brokers_data = data.get("brokers") if isinstance(data, dict) else None
-            records = brokers_data.get("records") if isinstance(brokers_data, dict) else None
-            if not isinstance(records, list) or not records:
+            data = payload.get("data")
+            brokers = data.get("brokers") if isinstance(data, dict) else None
+            if not isinstance(brokers, dict):
+                raise IncogniApiError("Brokers response is missing brokers")
+
+            if expected_total is None:
+                try:
+                    expected_total = int(brokers.get("totalCount"))
+                except (TypeError, ValueError):
+                    expected_total = None
+
+            page_records = brokers.get("records")
+            if not isinstance(page_records, list):
+                raise IncogniApiError("Brokers response contains invalid records")
+            valid_records = [item for item in page_records if isinstance(item, dict)]
+            records.extend(valid_records)
+
+            if not valid_records or len(valid_records) < page_size:
                 break
-
-            valid = [r for r in records if isinstance(r, dict)]
-            all_records.extend(valid)
-            if len(valid) < page_size:
+            if expected_total is not None and len(records) >= expected_total:
                 break
-
-        return all_records
-
-    @staticmethod
-    def _find_nested_value(obj: Any, candidate_keys: tuple[str, ...]) -> Any | None:
-        """Find the first nested value matching one of the candidate keys."""
-        if isinstance(obj, dict):
-            for key in candidate_keys:
-                if key in obj:
-                    return obj[key]
-            for value in obj.values():
-                found = IncogniApiClient._find_nested_value(value, candidate_keys)
-                if found is not None:
-                    return found
-        elif isinstance(obj, list):
-            for item in obj:
-                found = IncogniApiClient._find_nested_value(item, candidate_keys)
-                if found is not None:
-                    return found
-        return None
-
-    @staticmethod
-    def _find_broker_like_list(obj: Any) -> list[dict[str, Any]] | None:
-        """Find a nested list that looks like a broker/removal-requests collection."""
-        if isinstance(obj, list):
-            if obj and all(isinstance(item, dict) for item in obj):
-                if any(
-                    any(k in item for k in ("broker", "category", "status", "broker_name", "name"))
-                    for item in obj
-                ):
-                    return obj  # type: ignore[return-value]
-            for item in obj:
-                found = IncogniApiClient._find_broker_like_list(item)
-                if found is not None:
-                    return found
-        elif isinstance(obj, dict):
-            for value in obj.values():
-                found = IncogniApiClient._find_broker_like_list(value)
-                if found is not None:
-                    return found
-        return None
-
-    # ------------------------------------------------------------------
-    # API calls
-    # ------------------------------------------------------------------
-
-    async def get_stats(self) -> dict[str, Any]:
-        """Fetch dashboard statistics."""
-        try:
-            return await self._request_json_with_reauth(API_STATS_PATH_CANDIDATES)
-        except IncogniApiError as err:
-            try:
-                details = await self._get_broker_details_graphql()
-                overview = details.get("overview") if isinstance(details, dict) else None
-                if isinstance(overview, dict):
-                    all_data = overview.get("all") or {}
-                    in_progress_data = overview.get("in_progress") or {}
-                    monitoring = overview.get("monitoring") or {}
-                    suppressed = overview.get("suppressed") or {}
-
-                    completed_total = int(suppressed.get("total", 0))
-                    in_progress_total = int(in_progress_data.get("total", 0))
-                    total_sent = int(all_data.get("total", 0))
-                    scheduled_total = int(monitoring.get("total", 0))
-
-                    # Broker severity counts + status counts via Brokers query totalCount
-                    brokers_high = 0
-                    brokers_medium = 0
-                    brokers_low = 0
-                    brokers_total = total_sent
-                    try:
-                        brokers_high = await self._get_brokers_graphql_count({"severity": "high"})
-                        brokers_medium = await self._get_brokers_graphql_count({"severity": "medium"})
-                        brokers_low = await self._get_brokers_graphql_count({"severity": "low"})
-                        brokers_total = await self._get_brokers_graphql_count({})
-                        # Also get precise scheduled (monitoring) count from Brokers query
-                        scheduled_from_brokers = await self._get_brokers_graphql_count({"status": "monitoring"})
-                        if scheduled_from_brokers > 0 or scheduled_total == 0:
-                            scheduled_total = scheduled_from_brokers
-                        # And precise completed (suppressed) count
-                        completed_from_brokers = await self._get_brokers_graphql_count({"status": "suppressed"})
-                        if completed_from_brokers > 0 or completed_total == 0:
-                            completed_total = completed_from_brokers
-                    except (IncogniApiError, IncogniConnectionError) as cnt_err:
-                        _LOGGER.debug("GraphQL broker count failed: %s", cnt_err)
-                        compliance = details.get("compliance") if isinstance(details, dict) else None
-                        if isinstance(compliance, dict):
-                            brokers_high = int(compliance.get("resistant", 0))
-                            brokers_medium = int(compliance.get("inconsistent", 0))
-                            brokers_low = int(compliance.get("compliant", 0)) + int(compliance.get("undetermined", 0))
-
-                    _LOGGER.debug(
-                        "Incogni GraphQL stats: completed=%s in_progress=%s total=%s scheduled=%s "
-                        "brokers h/m/l/t=%s/%s/%s/%s",
-                        completed_total, in_progress_total, total_sent, scheduled_total,
-                        brokers_high, brokers_medium, brokers_low, brokers_total,
-                    )
-
-                    return {
-                        "completed": completed_total,
-                        "in_progress": in_progress_total,
-                        "total_sent": total_sent,
-                        "scheduled": scheduled_total,
-                        "brokers_high": brokers_high,
-                        "brokers_medium": brokers_medium,
-                        "brokers_low": brokers_low,
-                        "brokers_total": brokers_total,
-                    }
-            except (IncogniApiError, IncogniConnectionError) as gql_err:
-                _LOGGER.warning("GraphQL stats fallback failed: %s", gql_err)
-
-            user_payload = await self._get_authenticated_user()
-            user_data = user_payload.get("data") if isinstance(user_payload, dict) else None
-            if not isinstance(user_data, dict):
-                raise err
-
-            stats = self._find_nested_value(
-                user_data,
-                (
-                "stats",
-                "removal_requests_stats",
-                "removalRequestsStats",
-                "dashboard_stats",
-                "dashboardStats",
-                ),
+        else:
+            _LOGGER.warning(
+                "Stopped Incogni broker pagination after %s pages", max_pages
             )
-            if isinstance(stats, dict):
-                return stats
 
-            raise IncogniApiError(
-                "No compatible endpoint found for stats and no stats in authenticated-user payload"
-            ) from err
+        return records
 
-    async def get_brokers(self, page: int = 1, per_page: int = 500) -> dict[str, Any]:
-        """Fetch broker overview."""
-        params = {"page": page, "per_page": per_page}
+    async def _request_rest_json(
+        self,
+        paths: tuple[str, ...],
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Call the first available legacy REST endpoint."""
+        for path in paths:
+            for attempt in range(2):
+                await self._ensure_authenticated()
+                try:
+                    async with self._session.get(
+                        f"{API_BASE_URL}{path}",
+                        headers=self._auth_headers(),
+                        params=params,
+                        timeout=REQUEST_TIMEOUT,
+                    ) as response:
+                        if response.status == 404:
+                            break
+                        if response.status in (401, 403):
+                            if attempt == 0:
+                                self._invalidate_auth()
+                                continue
+                            raise IncogniAuthError(
+                                f"Incogni rejected the request to {path}"
+                            )
+                        if response.status >= 400:
+                            text = await response.text()
+                            raise IncogniApiError(
+                                f"Request to {path} failed with status "
+                                f"{response.status}: {text[:300]}"
+                            )
+                        payload = await self._response_json(response, path)
+                except asyncio.TimeoutError as err:
+                    raise IncogniConnectionError(
+                        f"Request to {path} timed out"
+                    ) from err
+                except aiohttp.ClientConnectionError as err:
+                    raise IncogniConnectionError(
+                        f"Cannot connect to Incogni: {err}"
+                    ) from err
+                except aiohttp.ClientError as err:
+                    raise IncogniApiError(
+                        f"HTTP error during request to {path}: {err}"
+                    ) from err
+
+                if api_error := self._api_error(payload):
+                    code, message = api_error
+                    if code in (401, 403) and attempt == 0:
+                        self._invalidate_auth()
+                        continue
+                    if code in (401, 403):
+                        raise IncogniAuthError(message)
+                    raise IncogniApiError(message)
+                return payload
+
+        raise IncogniApiError("No compatible Incogni REST endpoint was found")
+
+    @staticmethod
+    def _to_int(value: Any) -> int:
+        """Safely coerce an API value to a non-negative integer."""
         try:
-            return await self._request_json_with_reauth(
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _normalize_severity(value: Any) -> str:
+        """Map the GraphQL numeric severity to a risk band."""
+        if isinstance(value, str) and value.lower() in ("high", "medium", "low"):
+            return value.lower()
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return "low"
+        if number >= 7:
+            return "high"
+        if number >= 4:
+            return "medium"
+        return "low"
+
+    @classmethod
+    def _normalize_graphql_brokers(
+        cls, records: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Normalize GraphQL records for Home Assistant."""
+        result: list[dict[str, Any]] = []
+        for item in records:
+            statuses = item.get("userStatuses")
+            status = "unknown"
+            if isinstance(statuses, list):
+                for candidate in statuses:
+                    if isinstance(candidate, dict) and candidate.get("status"):
+                        status = str(candidate["status"]).lower()
+                        break
+
+            risks = item.get("risks")
+            risk_names = (
+                [
+                    str(risk["name"])
+                    for risk in risks
+                    if isinstance(risk, dict) and risk.get("name")
+                ]
+                if isinstance(risks, list)
+                else []
+            )
+            result.append(
+                {
+                    "id": item.get("id") or item.get("externalId"),
+                    "name": str(item.get("name") or "Unknown"),
+                    "status": status,
+                    "category": str(item.get("type") or "other").lower(),
+                    "severity": cls._normalize_severity(item.get("severity")),
+                    "compliance_score": item.get("complianceScore"),
+                    "average_resolution_time": item.get("avgResolutionTime"),
+                    "recurring_interval": item.get("recurringInterval"),
+                    "risks": risk_names,
+                    "last_updated": item.get("updatedAt") or item.get("createdAt"),
+                }
+            )
+        return result
+
+    @classmethod
+    def _build_graphql_stats(
+        cls,
+        details: dict[str, Any] | None,
+        brokers: list[dict[str, Any]],
+    ) -> dict[str, int]:
+        """Build statistics from overview data and the fetched broker list."""
+        overview = details.get("overview") if isinstance(details, dict) else None
+        overview = overview if isinstance(overview, dict) else {}
+
+        def overview_total(key: str) -> int:
+            value = overview.get(key)
+            return cls._to_int(value.get("total")) if isinstance(value, dict) else 0
+
+        statuses: dict[str, int] = {}
+        severities = {"high": 0, "medium": 0, "low": 0}
+        for broker in brokers:
+            status = str(broker.get("status") or "unknown").lower()
+            statuses[status] = statuses.get(status, 0) + 1
+            severity = str(broker.get("severity") or "low").lower()
+            if severity in severities:
+                severities[severity] += 1
+
+        total_sent = overview_total("all")
+        completed = overview_total("suppressed")
+        in_progress = overview_total("in_progress")
+        scheduled = overview_total("monitoring")
+
+        # A complete broker list is also a useful fallback if an overview field
+        # is absent, while preserving legitimate zero values from BrokerDetails.
+        if brokers and not overview:
+            total_sent = len(brokers)
+            completed = statuses.get("suppressed", 0)
+            in_progress = statuses.get("in_progress", 0)
+            scheduled = statuses.get("monitoring", 0)
+
+        return {
+            "completed": completed,
+            "in_progress": in_progress,
+            "total_sent": total_sent,
+            "scheduled": scheduled,
+            "brokers_high": severities["high"],
+            "brokers_medium": severities["medium"],
+            "brokers_low": severities["low"],
+            "brokers_total": len(brokers),
+        }
+
+    async def get_dashboard_data(self) -> dict[str, Any]:
+        """Fetch and normalize the complete dashboard in one coordinated cycle."""
+        results = await asyncio.gather(
+            self._get_broker_details_graphql(),
+            self._get_brokers_graphql_all(),
+            return_exceptions=True,
+        )
+        details_result, brokers_result = results
+
+        for result in results:
+            if isinstance(result, IncogniAuthError):
+                raise result
+
+        details = details_result if isinstance(details_result, dict) else None
+        broker_records = brokers_result if isinstance(brokers_result, list) else None
+
+        if details is not None and broker_records is not None:
+            brokers = self._normalize_graphql_brokers(broker_records or [])
+            return {
+                "stats": self._build_graphql_stats(details, brokers),
+                "brokers": brokers,
+            }
+
+        _LOGGER.debug(
+            "Incogni GraphQL unavailable, trying legacy REST endpoints: %s; %s",
+            details_result,
+            brokers_result,
+        )
+        rest_results = await asyncio.gather(
+            self._request_rest_json(API_STATS_PATH_CANDIDATES),
+            self._request_rest_json(
                 API_BROKERS_PATH_CANDIDATES,
-                params=params,
+                params={"page": 1, "per_page": 500},
+            ),
+            return_exceptions=True,
+        )
+        for result in rest_results:
+            if isinstance(result, IncogniAuthError):
+                raise result
+
+        if not all(isinstance(result, dict) for result in rest_results):
+            errors = [
+                result
+                for result in (*results, *rest_results)
+                if isinstance(result, Exception)
+            ]
+            connection_error = next(
+                (err for err in errors if isinstance(err, IncogniConnectionError)),
+                None,
             )
-        except IncogniApiError as err:
-            try:
-                all_brokers = await self._get_brokers_graphql_all(filters={}, page_size=100)
+            if connection_error:
+                raise connection_error
+            raise IncogniApiError(f"Unable to fetch Incogni dashboard: {errors[-1]}")
 
-                if all_brokers:
-                    # Map numeric severity to high/medium/low.
-                    # Incogni uses numeric severity; the web app groups:
-                    #   high   → severity >= 7
-                    #   medium → severity 4-6
-                    #   low    → severity <= 3
-                    def _map_severity(item: dict[str, Any]) -> str:
-                        raw = item.get("severity")
-                        if raw is None:
-                            return "low"
-                        try:
-                            val = int(raw)
-                        except (TypeError, ValueError):
-                            return "low"
-                        if val >= 7:
-                            return "high"
-                        if val >= 4:
-                            return "medium"
-                        return "low"
-
-                    result: list[dict[str, Any]] = []
-                    for item in all_brokers:
-                        statuses = item.get("userStatuses")
-                        status_val = "unknown"
-                        if isinstance(statuses, list) and statuses:
-                            first = statuses[0]
-                            if isinstance(first, dict) and first.get("status"):
-                                status_val = str(first["status"]).lower()
-
-                        result.append(
-                            {
-                                "id": item.get("id") or item.get("externalId"),
-                                "name": item.get("name") or "Unknown",
-                                "status": status_val,
-                                "category": str(item.get("complianceScore", "unknown")).lower(),
-                                "severity": _map_severity(item),
-                                "last_updated": item.get("updatedAt") or item.get("createdAt"),
-                            }
-                        )
-
-                    _LOGGER.debug("Incogni GraphQL brokers: fetched %s records", len(result))
-                    return {"data": result}
-            except (IncogniApiError, IncogniConnectionError) as gql_err:
-                _LOGGER.warning("GraphQL brokers fallback failed: %s", gql_err)
-
-            user_payload = await self._get_authenticated_user()
-            user_data = user_payload.get("data") if isinstance(user_payload, dict) else None
-            if not isinstance(user_data, dict):
-                raise err
-
-            brokers = self._find_nested_value(
-                user_data,
-                (
-                    "brokers",
-                    "removal_requests",
-                    "removalRequests",
-                    "items",
-                ),
+        raw_stats = rest_results[0]
+        raw_brokers = rest_results[1]
+        brokers = self.parse_brokers(raw_brokers)
+        stats = self.parse_stats(raw_stats)
+        if brokers:
+            stats.update(
+                {
+                    "brokers_high": sum(
+                        broker["severity"] == "high" for broker in brokers
+                    ),
+                    "brokers_medium": sum(
+                        broker["severity"] == "medium" for broker in brokers
+                    ),
+                    "brokers_low": sum(
+                        broker["severity"] == "low" for broker in brokers
+                    ),
+                    "brokers_total": len(brokers),
+                }
             )
-            if isinstance(brokers, list):
-                return {"data": brokers}
+        return {"stats": stats, "brokers": brokers}
 
-            broker_like = self._find_broker_like_list(user_data)
-            if broker_like is not None:
-                return {"data": broker_like}
+    async def get_stats(self) -> dict[str, int]:
+        """Fetch normalized dashboard statistics."""
+        return (await self.get_dashboard_data())["stats"]
 
-            raise IncogniApiError(
-                "No compatible endpoint found for brokers and no broker list in authenticated-user payload"
-            ) from err
-
-    # ------------------------------------------------------------------
-    # Parsed helpers
-    # ------------------------------------------------------------------
+    async def get_brokers(self) -> dict[str, Any]:
+        """Fetch normalized broker data."""
+        return {"data": (await self.get_dashboard_data())["brokers"]}
 
     @staticmethod
     def parse_stats(raw: dict[str, Any]) -> dict[str, int]:
-        """Parse stats response into a flat dict with known keys."""
-        # Try several possible response shapes
-        data = raw.get("data") or raw
+        """Parse a legacy stats response into known keys."""
+        nested = raw.get("data") if isinstance(raw, dict) else None
+        data = nested if isinstance(nested, dict) else raw
 
-        def _get(keys: list[str], default: int = 0) -> int:
-            for k in keys:
-                v = data.get(k)
-                if v is not None:
+        def get_value(*keys: str) -> int:
+            for key in keys:
+                value = data.get(key)
+                if value is not None:
                     try:
-                        return int(v)
+                        return max(0, int(value))
                     except (TypeError, ValueError):
                         continue
-            return default
+            return 0
 
         return {
-            "completed": _get(
-                ["completed", "completed_count", "completedCount"]
+            "completed": get_value("completed", "completed_count", "completedCount"),
+            "in_progress": get_value(
+                "in_progress", "in_progress_count", "inProgressCount", "inprogress"
             ),
-            "in_progress": _get(
-                ["in_progress", "in_progress_count", "inProgressCount", "inprogress"]
+            "total_sent": get_value(
+                "total_sent", "total", "total_count", "totalCount", "totalSent"
             ),
-            "total_sent": _get(
-                ["total_sent", "total", "total_count", "totalCount", "totalSent"]
+            "scheduled": get_value("scheduled", "scheduled_count", "scheduledCount"),
+            "brokers_high": get_value("brokers_high", "high_risk", "high", "resistant"),
+            "brokers_medium": get_value(
+                "brokers_medium", "medium_risk", "medium", "inconsistent"
             ),
-            "scheduled": _get(
-                ["scheduled", "scheduled_count", "scheduledCount"]
-            ),
-            "brokers_high": _get(
-                ["brokers_high", "high_risk", "high", "resistant"]
-            ),
-            "brokers_medium": _get(
-                ["brokers_medium", "medium_risk", "medium", "inconsistent"]
-            ),
-            "brokers_low": _get(
-                ["brokers_low", "low_risk", "low", "compliant"]
-            ),
-            "brokers_total": _get(
-                ["brokers_total", "total_brokers", "brokers", "all"]
+            "brokers_low": get_value("brokers_low", "low_risk", "low", "compliant"),
+            "brokers_total": get_value(
+                "brokers_total", "total_brokers", "brokers", "all"
             ),
         }
 
-    @staticmethod
-    def parse_brokers(raw: dict[str, Any]) -> list[dict[str, Any]]:
-        """Parse broker list from the API response."""
-        # Various possible response shapes
+    @classmethod
+    def parse_brokers(cls, raw: dict[str, Any]) -> list[dict[str, Any]]:
+        """Parse a legacy broker response."""
         data = raw.get("data") if isinstance(raw, dict) else None
         if isinstance(data, dict):
-            items: list[Any] = (
+            items = (
                 data.get("removal_requests")
                 or data.get("brokers")
                 or data.get("items")
@@ -748,46 +741,41 @@ class IncogniApiClient:
                 or []
             )
         if not isinstance(items, list):
-            items = []
+            return []
 
         result: list[dict[str, Any]] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
-            broker_info = item.get("broker") or item
-
-            # If the item already has a valid severity (from GraphQL fallback),
-            # preserve it instead of re-mapping via SEVERITY_MAP.
-            existing_severity = item.get("severity")
-            if existing_severity in ("high", "medium", "low"):
-                severity = existing_severity
-                category = item.get("category") or broker_info.get("category") or "other"
+            raw_broker = item.get("broker")
+            broker = raw_broker if isinstance(raw_broker, dict) else item
+            category = str(
+                broker.get("category") or item.get("category") or "other"
+            ).lower()
+            severity = item.get("severity")
+            if not isinstance(severity, str) or severity.lower() not in (
+                "high",
+                "medium",
+                "low",
+            ):
+                severity = SEVERITY_MAP.get(category, cls._normalize_severity(severity))
             else:
-                category = (
-                    broker_info.get("category")
-                    or item.get("category")
-                    or "other"
-                )
-                severity = SEVERITY_MAP.get(category, "low")
-
+                severity = severity.lower()
             result.append(
                 {
-                    "id": item.get("id") or broker_info.get("id"),
-                    "name": (
-                        broker_info.get("name")
+                    "id": item.get("id") or broker.get("id"),
+                    "name": str(
+                        broker.get("name")
                         or item.get("broker_name")
                         or item.get("name")
                         or "Unknown"
                     ),
-                    "status": (
-                        item.get("status")
-                        or item.get("state")
-                        or "unknown"
-                    ),
+                    "status": str(
+                        item.get("status") or item.get("state") or "unknown"
+                    ).lower(),
                     "category": category,
                     "severity": severity,
                     "last_updated": item.get("updated_at") or item.get("updatedAt"),
                 }
             )
         return result
-

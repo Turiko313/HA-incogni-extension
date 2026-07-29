@@ -1,4 +1,5 @@
 """Sensors for the Incogni integration."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -145,12 +147,7 @@ def _resolve_path(data: dict[str, Any], path: tuple[str, ...]) -> Any:
 def _account_slug(entry: ConfigEntry) -> str:
     """Return a sanitised slug for unique_id / entity name generation."""
     account_name = entry.data.get(CONF_ACCOUNT_NAME) or entry.data[CONF_EMAIL]
-    return (
-        account_name.replace("@", "_at_")
-        .replace(".", "_")
-        .replace(" ", "_")
-        .lower()
-    )
+    return account_name.replace("@", "_at_").replace(".", "_").replace(" ", "_").lower()
 
 
 def _account_display_name(entry: ConfigEntry) -> str:
@@ -195,7 +192,9 @@ class IncogniSensor(CoordinatorEntity[IncogniDataUpdateCoordinator], SensorEntit
         """Return the current sensor value."""
         if self.coordinator.data is None:
             return 0
-        return int(_resolve_path(self.coordinator.data, self.entity_description.data_path))
+        return int(
+            _resolve_path(self.coordinator.data, self.entity_description.data_path)
+        )
 
 
 class IncogniBrokerOverviewSensor(
@@ -218,6 +217,10 @@ class IncogniBrokerOverviewSensor(
         self._attr_native_unit_of_measurement = "brokers"
         self._attr_state_class = SensorStateClass.MEASUREMENT
         self._attr_device_info = _device_info(entry)
+        # This entity carries a large diagnostic payload. Keep it opt-in to
+        # avoid unnecessary recorder database growth for new installations.
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        self._attr_entity_registry_enabled_default = False
 
     @property
     def native_value(self) -> int:
@@ -227,7 +230,9 @@ class IncogniBrokerOverviewSensor(
         brokers: list[dict[str, Any]] = self.coordinator.data.get("brokers", [])
         if brokers:
             return len(brokers)
-        return int(_resolve_path(self.coordinator.data, ("brokers_by_severity", "total")))
+        return int(
+            _resolve_path(self.coordinator.data, ("brokers_by_severity", "total"))
+        )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
