@@ -385,10 +385,11 @@ class IncogniApiClient:
         return details
 
     async def _get_brokers_graphql_all(
-        self, page_size: int = 100, max_pages: int = 50
+        self, page_size: int = 30, max_pages: int = 50
     ) -> list[dict[str, Any]]:
         """Fetch the complete broker list with bounded pagination."""
-        records: list[dict[str, Any]] = []
+        records_by_id: dict[str, dict[str, Any]] = {}
+        unkeyed_records: list[dict[str, Any]] = []
         expected_total: int | None = None
 
         for page in range(1, max_pages + 1):
@@ -418,18 +419,32 @@ class IncogniApiClient:
             if not isinstance(page_records, list):
                 raise IncogniApiError("Brokers response contains invalid records")
             valid_records = [item for item in page_records if isinstance(item, dict)]
-            records.extend(valid_records)
+            for item in valid_records:
+                broker_id = item.get("id") or item.get("externalId")
+                if broker_id is None:
+                    unkeyed_records.append(item)
+                    continue
+                records_by_id[str(broker_id)] = item
 
-            if not valid_records or len(valid_records) < page_size:
+            collected_count = len(records_by_id) + len(unkeyed_records)
+            if expected_total is not None and collected_count >= expected_total:
                 break
-            if expected_total is not None and len(records) >= expected_total:
+            # Incogni can return short and overlapping pages before all records
+            # have been delivered. Only an empty page reliably marks the end.
+            if not valid_records:
+                if expected_total is not None and collected_count < expected_total:
+                    _LOGGER.warning(
+                        "Incogni broker pagination ended with %s of %s records",
+                        collected_count,
+                        expected_total,
+                    )
                 break
         else:
             _LOGGER.warning(
                 "Stopped Incogni broker pagination after %s pages", max_pages
             )
 
-        return records
+        return [*records_by_id.values(), *unkeyed_records]
 
     async def _request_rest_json(
         self,

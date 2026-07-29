@@ -206,6 +206,64 @@ async def test_dashboard_uses_one_overview_and_one_broker_query(
     ]
 
 
+async def test_broker_pagination_accepts_short_pages_and_deduplicates(
+    aiohttp_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Incogni's short, overlapping pages still produce every unique broker."""
+    requested_pages: list[int] = []
+
+    async def login(_: web.Request) -> web.Response:
+        return web.json_response({"data": {"token": "token"}})
+
+    async def authenticated_user(_: web.Request) -> web.Response:
+        return web.json_response({"data": {"emailVerifiedAt": "now"}})
+
+    async def graphql(request: web.Request) -> web.Response:
+        body = await request.json()
+        options = body["variables"]["fetchOptions"]
+        assert options["pageSize"] == 30
+        page = options["page"]
+        requested_pages.append(page)
+        page_ids = {
+            1: ("1", "2"),
+            2: ("2", "3"),
+            3: ("4", "5"),
+        }.get(page, ())
+        return web.json_response(
+            {
+                "data": {
+                    "brokers": {
+                        "totalCount": 5,
+                        "records": [
+                            {
+                                "id": broker_id,
+                                "name": f"Broker {broker_id}",
+                                "severity": 4,
+                                "userStatuses": [{"status": "in_progress"}],
+                            }
+                            for broker_id in page_ids
+                        ],
+                    }
+                }
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/auth/api/login", login)
+    app.router.add_post("/auth/api/authenticated-user", authenticated_user)
+    app.router.add_post("/graphql", graphql)
+    test_client = await aiohttp_client(app, cookie_jar=aiohttp.CookieJar(unsafe=True))
+    _configure_urls(monkeypatch, str(test_client.make_url("")).rstrip("/"))
+
+    brokers = await IncogniApiClient(
+        "user@example.com", "secret", test_client.session
+    )._get_brokers_graphql_all()
+
+    assert requested_pages == [1, 2, 3]
+    assert [broker["id"] for broker in brokers] == ["1", "2", "3", "4", "5"]
+
+
 async def test_graphql_reauthenticates_once_after_unauthorized_response(
     aiohttp_client: Any,
     monkeypatch: pytest.MonkeyPatch,
