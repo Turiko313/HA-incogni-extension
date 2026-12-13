@@ -202,6 +202,12 @@ class IncogniBrokerOverviewSensor(
 ):
     """Sensor providing a full broker overview as extra state attributes."""
 
+    # Keep the live lists available to dashboards and templates. If the combined
+    # payload exceeds Recorder's limit, even the statistics unit would be lost.
+    _unrecorded_attributes = frozenset(
+        {"brokers", "high_risk", "medium_risk", "low_risk"}
+    )
+
     def __init__(
         self,
         coordinator: IncogniDataUpdateCoordinator,

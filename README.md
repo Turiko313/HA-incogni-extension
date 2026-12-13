@@ -51,6 +51,11 @@ Integration Home Assistant pour surveiller votre tableau de bord [Incogni](https
 | `sensor.incogni_total_brokers` | Total de brokers |
 | `sensor.incogni_broker_overview` | Vue complète (attributs : liste détaillée, désactivée par défaut) |
 
+Le capteur de vue d’ensemble conserve le nombre de courtiers et son unité
+`brokers` dans l’historique. Depuis la version 1.2.3, les listes `brokers`,
+`high_risk`, `medium_risk` et `low_risk` restent disponibles en direct dans les
+cartes et les modèles. Home Assistant ne les enregistre plus dans la base de données.
+
 ## Exemple de carte Lovelace
 
 ```yaml
