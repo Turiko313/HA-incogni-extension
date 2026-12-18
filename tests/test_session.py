@@ -9,7 +9,7 @@ import pytest
 from custom_components.incogni.api import IncogniApiClient
 
 
-async def test_concurrent_refresh_is_serialized(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_single_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     client = IncogniApiClient("user@example.invalid", "fake", Mock())
     calls = 0
 
